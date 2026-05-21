@@ -1,0 +1,759 @@
+// FBA备货协同 SaaS - 数据库schema
+// 多租户(tenant_id隔离) + 三角色RBAC
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+// ============== 租户 / 用户 ==============
+
+model Tenant {
+  id           Int       @id @default(autoincrement())
+  name         String    @db.VarChar(120)
+  plan         String    @default("free") @db.VarChar(20) // free / pro / enterprise
+  jiajiaToken         String?   @map("jiajia_token") @db.VarChar(255) // 旧字段, 兼容保留
+  // G+ ERP 凭证 (一个租户一对)
+  jiajiaAppId         String?   @map("jiajia_app_id") @db.VarChar(120)
+  jiajiaAppKey        String?   @map("jiajia_app_key") @db.VarChar(255) // 长期密钥(应加密)
+  jiajiaAccessToken   String?   @map("jiajia_access_token") @db.Text    // 1天有效, 自动刷新
+  jiajiaTokenExpireAt DateTime? @map("jiajia_token_expire_at")          // 过期时间
+  // v0.5.4: SKU 白名单过滤开关 - true 时 G+ 拉取后只保留 sku_base_info 里的 SKU
+  // 默认 false (拉全量); 业务方在 sku_base_info 完整录入后自己打开
+  skuFilterEnabled    Boolean   @default(false) @map("sku_filter_enabled")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+  isActive     Boolean   @default(true) @map("is_active")
+  
+  users        User[]
+  skus         Sku[]
+  snapshots    Snapshot[]
+
+  @@map("tenants")
+}
+
+// 三角色: operator(运营员) / supervisor(主管) / admin(管理员)
+// 另有隐藏的 superadmin (跨租户)
+model User {
+  id            Int       @id @default(autoincrement())
+  tenantId      Int       @map("tenant_id")
+  email         String    @unique @db.VarChar(120)
+  passwordHash  String    @map("password_hash") @db.VarChar(255)
+  name          String    @db.VarChar(80)
+  role          String    @db.VarChar(20) // operator / supervisor / admin / superadmin
+  isActive      Boolean   @default(true) @map("is_active")
+  deletedAt     DateTime? @map("deleted_at") // 软删除标记 (非null=已删除)
+  lastLoginAt   DateTime? @map("last_login_at")
+  passwordChangedAt DateTime? @map("password_changed_at") // 改密后老token失效
+  mustChangePassword Boolean @default(false) @map("must_change_password") // ⭐ 首次登录强制改密
+  jiajiaAccountName String? @map("jiajia_account_name") @db.VarChar(80) // G+里的负责人姓名 (用于绑定)
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+  
+  tenant        Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  ownedSkus     Sku[]     @relation("SkuOwner")
+  
+  @@index([tenantId])
+  @@index([email])
+  @@map("users")
+}
+
+// 刷新token表(可选, 实现refreshToken时用)
+model RefreshToken {
+  id         Int      @id @default(autoincrement())
+  userId     Int      @map("user_id")
+  token      String   @unique @db.VarChar(255)
+  expiresAt  DateTime @map("expires_at")
+  revokedAt  DateTime? @map("revoked_at")
+  createdAt  DateTime @default(now()) @map("created_at")
+  
+  @@index([userId])
+  @@index([token])
+  @@map("refresh_tokens")
+}
+
+// ============== 业务核心 ==============
+
+// SKU产品基础信息(每租户隔离)
+model Sku {
+  id              Int       @id @default(autoincrement())
+  tenantId        Int       @map("tenant_id")
+  skuCode         String    @map("sku_code") @db.VarChar(120) // 不全局唯一,但租户内唯一
+  asin            String?   @db.VarChar(20)
+  msku            String?   @db.VarChar(120)
+  fnsku           String?   @db.VarChar(20)
+  model           String?   @db.VarChar(120)
+  prodClass       String?   @map("prod_class") @db.VarChar(40) // A类/B类等
+  brand           String?   @db.VarChar(80)
+  category        String?   @db.VarChar(80)
+  marketplace     String    @default("US") @db.VarChar(8) // US/CA/UK等
+  boxQty          Int       @default(1) @map("box_qty")
+  pack            Int       @default(1)
+  factory         String?   @db.VarChar(80)
+  ownerId         Int?      @map("owner_id") // 负责人 (User.id)
+  deptId          Int?      @map("dept_id")    // ⭐ 所属部门 (Department.id)
+  cost            Decimal?  @db.Decimal(10, 2)
+  isActive        Boolean   @default(true) @map("is_active")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+  
+  tenant          Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  owner           User?     @relation("SkuOwner", fields: [ownerId], references: [id])
+  inventoryRecords InventoryRecord[]
+  forecasts       Forecast[]
+  
+  @@unique([tenantId, skuCode])
+  @@index([tenantId, ownerId])
+  @@index([tenantId, deptId])
+  @@index([asin])
+  @@map("skus")
+}
+
+// 库存快照(每次上传Excel或同步API都生成1条)
+model Snapshot {
+  id          Int       @id @default(autoincrement())
+  tenantId    Int       @map("tenant_id")
+  snapDate    DateTime  @map("snap_date") @db.Date // 数据快照日期(用户指定)
+  source      String    @db.VarChar(20) // excel_us / excel_ca / jiajia_api / manual
+  uploadedBy  Int?      @map("uploaded_by") // User.id
+  rowCount    Int       @default(0) @map("row_count")
+  // 整个baseRows的JSON (前端直接消费, 不需要重新组装)
+  // 大约 3000行 * 1KB = 3MB, MySQL TEXT支持
+  // 后续可改为 LONGTEXT 或 S3
+  rawRowsJson String?   @map("raw_rows_json") @db.LongText
+  notes       String?   @db.Text
+  createdAt   DateTime  @default(now()) @map("created_at")
+  
+  tenant      Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  records     InventoryRecord[]
+  
+  @@index([tenantId, snapDate])
+  @@index([tenantId, createdAt])
+  @@map("snapshots")
+}
+
+// 库存数据(每个snapshot+sku对应1行)
+model InventoryRecord {
+  id            Int      @id @default(autoincrement())
+  snapshotId    Int      @map("snapshot_id")
+  skuId         Int      @map("sku_id")
+  // FBA
+  fbaA          Int      @default(0) @map("fba_a")  // 可售
+  fbaT          Int      @default(0) @map("fba_t")  // 在途
+  fbaI          Int      @default(0) @map("fba_i")  // 入库中
+  // 海外仓 (5槽: 主仓+其他, 用JSON存)
+  owArrJson     String?  @map("ow_arr_json") @db.Text // [BP, 猩猩, 未半, 大榕树, 九方]
+  whTot         Int      @default(0) @map("wh_tot")
+  // 工厂/在制
+  facRem        Int      @default(0) @map("fac_rem")
+  inPTot        Int      @default(0) @map("in_p_tot") // 在制
+  // 销量周期
+  s7            Int      @default(0)
+  s30           Int      @default(0)
+  a7            Decimal? @db.Decimal(10, 2) // 近7天日均
+  a7_14         Decimal? @map("a7_14") @db.Decimal(10, 2)
+  a14_21        Decimal? @map("a14_21") @db.Decimal(10, 2)
+  // 库龄分8段(JSON)
+  ageBucketsJson String? @map("age_buckets_json") @db.Text
+  // 月度入库 (JSON: {4:n,5:n,6:n,7:n})
+  monthlyInboundJson String? @map("monthly_inbound_json") @db.Text
+  // 用户Excel"建议发货数量"
+  recQtyFromExcel Int    @default(0) @map("rec_qty_from_excel")
+  
+  snapshot      Snapshot @relation(fields: [snapshotId], references: [id], onDelete: Cascade)
+  sku           Sku      @relation(fields: [skuId], references: [id], onDelete: Cascade)
+  
+  @@unique([snapshotId, skuId])
+  @@index([skuId])
+  @@map("inventory_records")
+}
+
+// 月度预测 (每SKU每月1条)
+model Forecast {
+  id          Int      @id @default(autoincrement())
+  skuId       Int      @map("sku_id")
+  yearMonth   String   @map("year_month") @db.VarChar(7) // "2026-04"
+  qty         Decimal  @db.Decimal(12, 2)
+  source      String   @default("manual") @db.VarChar(20) // excel / api / manual / ai
+  editedBy    Int?     @map("edited_by") // User.id 谁改的
+  editedAt    DateTime @default(now()) @map("edited_at")
+  
+  sku         Sku      @relation(fields: [skuId], references: [id], onDelete: Cascade)
+  
+  @@unique([skuId, yearMonth])
+  @@index([skuId])
+  @@map("forecasts")
+}
+
+// 补货决策 (审批流)
+model ReplenishmentDecision {
+  id              Int       @id @default(autoincrement())
+  tenantId        Int       @map("tenant_id")
+  skuId           Int       @map("sku_id")
+  snapshotId      Int       @map("snapshot_id")
+  zone            String    @db.VarChar(20) // urgent / observe / sufficient / excess
+  recUps37        Int       @default(0) @map("rec_ups37")
+  recLtl68        Int       @default(0) @map("rec_ltl68")
+  proposedBy      Int       @map("proposed_by") // 运营员
+  proposedAt      DateTime  @default(now()) @map("proposed_at")
+  approvedBy      Int?      @map("approved_by") // 主管
+  approvedAt      DateTime? @map("approved_at")
+  status          String    @default("pending") @db.VarChar(20) // pending / approved / rejected / shipped
+  notes           String?   @db.Text
+  
+  @@index([tenantId, skuId])
+  @@index([status])
+  @@map("replenishment_decisions")
+}
+
+// 系统配置(每租户pipe参数)
+model PipeConfig {
+  id              Int      @id @default(autoincrement())
+  tenantId        Int      @unique @map("tenant_id")
+  configJson      String   @map("config_json") @db.Text // 整个pipe对象的JSON
+  updatedBy       Int?     @map("updated_by")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+  
+  @@map("pipe_configs")
+}
+
+// 审计日志
+// tenantId 可空: 登录失败 / 跨租户安全事件无 tenant 上下文
+model AuditLog {
+  id          Int       @id @default(autoincrement())
+  tenantId    Int?      @map("tenant_id")
+  userId      Int?      @map("user_id")
+  action      String    @db.VarChar(80) // login / upload_excel / sync_api / approve_repl ...
+  resource    String?   @db.VarChar(80) // sku:123 / snapshot:45
+  ip          String?   @db.VarChar(45)
+  metadata    String?   @db.Text // JSON
+  createdAt   DateTime  @default(now()) @map("created_at")
+  
+  @@index([tenantId, createdAt])
+  @@index([userId])
+  @@map("audit_logs")
+}
+
+// 仓库分类 (基于G+导出的"仓库资料"Excel)
+// 用途: 同步G+库存时, 根据 warehouseName 查 type, 决定库存归到哪一类
+model Warehouse {
+  id          Int       @id @default(autoincrement())
+  tenantId    Int       @map("tenant_id")
+  name        String    @db.VarChar(120) // 仓库名称(G+API返回的 warehouseName), 主键
+  // type: 标准4分类 (UI显示用)
+  type        String    @db.VarChar(20)  // 'fba' | 'overseas' | 'supplier' | 'thirdparty'
+  // subtype: 原始Excel sheet名 (审计/还原用)
+  subtype     String?   @db.VarChar(40)  // "Amazon.FBA" | "海外仓" | "供应商仓" | "三方仓" | "Walmart"...
+  country     String?   @db.VarChar(20)
+  shopName    String?   @map("shop_name") @db.VarChar(60) // 店铺名 (FBA仓有)
+  isActive    Boolean   @default(true) @map("is_active")  // G+里启用状态
+  deptId      Int?      @map("dept_id")  // ⭐ 所属部门 (null=共享仓 admin 管理)
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+  
+  @@unique([tenantId, name])
+  @@index([tenantId, type])
+  @@index([tenantId, deptId])
+  @@map("warehouses")
+}
+
+// 货件追踪 - 客户在亚马逊后台创建货件后 我们记录全生命周期
+// 数据来源: G+ /shipment 接口同步 + 我们生成的拆分 + 用户补录
+model FbaShipment {
+  id              Int       @id @default(autoincrement())
+  tenantId        Int       @map("tenant_id")
+  
+  // 标识
+  shipmentId      String?   @map("shipment_id") @db.VarChar(60) // 亚马逊 Shipment ID (FBA17X8...)
+  gerpCode        String?   @map("gerp_code") @db.VarChar(60)   // G+ 发货单号 (DLxxx)
+  
+  // 基本信息
+  fromWarehouse   String?   @map("from_warehouse") @db.VarChar(120)  // 海外仓 (BESTPURE/未半...)
+  toFbaWarehouse  String?   @map("to_fba_warehouse") @db.VarChar(40) // 亚马逊仓 (LAX9/ONT8...)
+  marketplace     String?   @db.VarChar(20)                        // US/CA/UK...
+  carrier         String?   @db.VarChar(40)                        // UPS/LTL/海运
+  deptId          Int?      @map("dept_id")                        // ⭐ 所属部门 (跟随 SKU)
+  
+  // SKU 列表 (JSON)
+  skuList         String?   @map("sku_list") @db.Text  // JSON: [{sku, qty, boxes}]
+  
+  // 估算值 (我们系统生成时填的)
+  estPallets      Int?      @map("est_pallets")
+  estWeightKg     Float?    @map("est_weight_kg")
+  estCBM          Float?    @map("est_cbm")
+  estBoxes        Int?      @map("est_boxes")
+  
+  // 实际值 (海外仓返打托数据后用户补录)
+  actualPallets   Int?      @map("actual_pallets")
+  actualWeightKg  Float?    @map("actual_weight_kg")
+  actualCBM       Float?    @map("actual_cbm")
+  actualBoxes     Int?      @map("actual_boxes")
+  
+  // 各托明细 (JSON 可选 - 用户需要时展开补录)
+  palletDetails   String?   @map("pallet_details") @db.Text 
+  // JSON: [{palletNo, weightKg, heightCm, boxes}]
+  
+  // 状态 (跟G+对齐)
+  status          String?   @db.VarChar(20)
+  // draft = 草稿
+  // pending_pallet = 待补录托数
+  // ready_pickup = 已补录待提货
+  // in_transit = 在途
+  // delivered = 已签收
+  // cancelled = 已取消
+  
+  // 关键时间点
+  createdDate     DateTime? @map("created_date") @db.Date  // 创建货件日期
+  shipDate        DateTime? @map("ship_date") @db.Date     // 实际发货日
+  arrivalDate     DateTime? @map("arrival_date") @db.Date  // 实际到货日
+  pickupDate      DateTime? @map("pickup_date") @db.Date   // 预约提货日
+  
+  // 备注
+  notes           String?   @db.Text
+  contractNo      String?   @map("contract_no") @db.VarChar(60)
+  
+  // 谁操作的
+  createdBy       Int?      @map("created_by")
+  updatedBy       Int?      @map("updated_by")
+  
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+  
+  @@unique([tenantId, shipmentId])
+  @@index([tenantId, status])
+  @@index([tenantId, createdDate])
+  @@index([tenantId, deptId])
+  @@index([gerpCode])
+  @@map("fba_shipments")
+}
+
+// ============== 部门 / 数据权限 ==============
+
+// 部门 - 按品牌分(也可按市场/职能)
+// 数据权限粒度: SKU+仓库+预测+批次+货件 全部按部门隔离
+model Department {
+  id          Int       @id @default(autoincrement())
+  tenantId    Int       @map("tenant_id")
+  code        String    @db.VarChar(20)  // 短代号 (BRA / BRB)
+  name        String    @db.VarChar(80)  // 显示名 (品牌A)
+  description String?   @db.Text
+  isActive    Boolean   @default(true) @map("is_active")
+  createdBy   Int?      @map("created_by")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+  
+  users       UserDepartment[]
+  
+  @@unique([tenantId, code])
+  @@unique([tenantId, name])
+  @@index([tenantId])
+  @@map("departments")
+}
+
+// 用户-部门 多对多
+model UserDepartment {
+  id           Int        @id @default(autoincrement())
+  userId       Int        @map("user_id")
+  departmentId Int        @map("department_id")
+  isPrimary    Boolean    @default(false) @map("is_primary") // 主部门 (用于默认显示)
+  isLeader     Boolean    @default(false) @map("is_leader")  // ⭐ 部门负责人 (G+样: 普通员工/部门负责人)
+  assignedAt   DateTime   @default(now()) @map("assigned_at")
+  assignedBy   Int?       @map("assigned_by")
+  
+  department   Department @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+  
+  @@unique([userId, departmentId])
+  @@index([userId])
+  @@index([departmentId])
+  @@map("user_departments")
+}
+
+// ============== Cron 任务状态 (B方案) ==============
+// 记录每次 cron 任务的运行状态 - 给 admin 监控用
+model CronJobStatus {
+  id             Int       @id @default(autoincrement())
+  tenantId       Int       @map("tenant_id")
+  jobName        String    @map("job_name") @db.VarChar(60) // sync_g_full
+  status         String    @db.VarChar(20)                  // running / success / failed
+  triggerType    String    @default("scheduled") @map("trigger_type") @db.VarChar(20) // scheduled / manual
+  startedAt      DateTime  @map("started_at")
+  finishedAt     DateTime? @map("finished_at")
+  durationMs     Int?      @map("duration_ms")
+  errorMessage   String?   @map("error_message") @db.Text
+  metadata       String?   @db.Text  // JSON: 含 counts等
+  createdAt      DateTime  @default(now()) @map("created_at")
+  
+  @@index([tenantId, jobName, startedAt])
+  @@index([tenantId, status])
+  @@map("cron_job_status")
+}
+
+// ============== 发货指令模板 (用户上传) ==============
+// 每个仓库 一个 Excel 模板 - 占位符 ${SKU}/${ASIN}/${QTY}/... 自动填充
+model ShipmentTemplate {
+  id            Int       @id @default(autoincrement())
+  tenantId      Int       @map("tenant_id")
+  warehouseMatch String   @map("warehouse_match") @db.VarChar(80)  // 仓名匹配 (如"多发货"会匹配"多发货-TOPPURE")
+  templateName  String    @map("template_name") @db.VarChar(120)
+  fileName      String    @map("file_name") @db.VarChar(255)        // 原始文件名
+  fileBlob      Bytes     @map("file_blob")                         // .xlsx 二进制
+  fileSize      Int       @map("file_size")                         // 字节数
+  description   String?   @db.Text                                    // 备注 - 占位符说明等
+  isActive      Boolean   @default(true) @map("is_active")
+  createdBy     Int?      @map("created_by")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+  
+  @@index([tenantId, isActive])
+  @@index([tenantId, warehouseMatch])
+  @@map("shipment_templates")
+}
+
+// ============== Snapshot Row (V2 拆表 - 替代大JSON) ==============
+// 之前 snapshot.rawRowsJson 一行存所有SKU(5-20MB)
+// 新版本 拆成关系表 + 索引 - 支持 分页/筛选/搜索/权限过滤
+// 旧 rawRowsJson 仍保留 - 兼容老快照 (fallback)
+model SnapshotRow {
+  id           Int      @id @default(autoincrement())
+  snapshotId   Int      @map("snapshot_id")
+  tenantId     Int      @map("tenant_id")
+  deptId       Int?     @map("dept_id")
+  
+  // 标识 (索引/搜索用)
+  sku          String   @db.VarChar(80)
+  msku         String?  @db.VarChar(80)
+  asin         String?  @db.VarChar(20)
+  fnsku        String?  @db.VarChar(20)
+  brand        String?  @db.VarChar(40)
+  prodClass    String?  @db.VarChar(80) @map("prod_class")
+  marketplace  String?  @db.VarChar(20)
+  
+  // 负责人 (operator 过滤用)
+  ownerName    String?  @db.VarChar(60) @map("owner_name")
+  ownerUserId  Int?     @map("owner_user_id")
+  
+  // 库存数字 - INT 字段 SQL可排序/聚合
+  fbaA         Int      @default(0) @map("fba_a")
+  fbaT         Int      @default(0) @map("fba_t")
+  fbaI         Int      @default(0) @map("fba_i")
+  whTot        Int      @default(0) @map("wh_tot")
+  facStock     Int      @default(0) @map("fac_stock")
+  inProd       Int      @default(0) @map("in_prod")
+  
+  // 销量
+  sum7         Int?     @map("sum_7")
+  sum30        Int?     @map("sum_30")
+  sum60        Int?     @map("sum_60")
+  sum90        Int?     @map("sum_90")
+  
+  // 完整的 SKU 数据 (含 apiOwByName/transferBatches/fbaInvBreakdown 等复杂字段)
+  // 用 JSON 保留 - 业务原样取出
+  fullData     Json     @map("full_data")
+  
+  createdAt    DateTime @default(now()) @map("created_at")
+  
+  @@index([snapshotId])
+  @@index([tenantId, snapshotId])
+  @@index([tenantId, sku])
+  @@index([tenantId, brand])
+  @@index([tenantId, ownerName])
+  @@index([tenantId, deptId])
+  @@map("snapshot_rows")
+}
+
+// ============== SKU 基础信息表 (v0.5.2 业务方上传 Excel) ==============
+// 包含装量/采购价/箱重/箱体积/尺寸等 30+ 字段
+// 用途: 
+//   1) 装量 boxQty 给 simulate 用 (5箱过滤生效)
+//   2) 采购价 给 资金占用计算
+//   3) 体积 / 重量 给 LTL 装柜 / UPS 运费计算
+//   4) 尺寸 给 亚马逊提报
+// 维护: Excel 增量上传 + 系统内单条编辑
+model SkuBaseInfo {
+  id             Int       @id @default(autoincrement())
+  tenantId       Int       @map("tenant_id")
+  
+  // ===== 标识字段 =====
+  ownerName      String?   @map("owner_name") @db.VarChar(60)   // 负责人
+  sku            String    @db.VarChar(80)                       // SKU (主键)
+  fnsku          String?   @db.VarChar(20)                       // FNSKU
+  u8cCode        String?   @map("u8c_code") @db.VarChar(40)      // U8C编码
+  orderCode      String?   @map("order_code") @db.VarChar(80)    // 下单存货编码
+  brandCode      String?   @map("brand_code") @db.VarChar(40)    // 品牌(内部代码)
+  modelName      String?   @map("model_name") @db.VarChar(40)    // 远大型号 (品牌名 POOLPURE)
+  productClass   String?   @map("product_class") @db.VarChar(40) // 品类 (产品型号 PLFPRB25-IN)
+  category       String?   @db.VarChar(40)                       // 品类细 (Spa/Pool)
+  
+  // ===== 成本 =====
+  costPcs        Float?    @map("cost_pcs")    // 采购价-PCS (单件)
+  costSet        Float?    @map("cost_set")    // 采购价-Set (套装)
+  
+  // ===== 装箱信息 =====
+  packQty        Int?      @map("pack_qty")    // PACK (每套件数)
+  boxQty         Int?      @map("box_qty")     // 装量 (每箱套数) ⭐ 关键字段
+  
+  // ===== 尺寸 / 重量 (cm/kg) =====
+  innerLen       Float?    @map("inner_len")   // 内盒长 cm
+  innerWid       Float?    @map("inner_wid")   // 内盒宽
+  innerHei       Float?    @map("inner_hei")   // 内盒高
+  outerLen       Float?    @map("outer_len")   // 外箱长 cm
+  outerWid       Float?    @map("outer_wid")
+  outerHei       Float?    @map("outer_hei")
+  outerWeight    Float?    @map("outer_weight") // 外箱重量 kg
+  boxVolume      Float?    @map("box_volume")   // 单箱体积 CBM
+  setVolume      Float?    @map("set_volume")   // 单套体积 CBM
+  
+  // ===== Amazon 分段 =====
+  sizeType       String?   @map("size_type") @db.VarChar(40)      // Standard-Size / Oversize
+  amzSizeTier    String?   @map("amz_size_tier") @db.VarChar(40)  // 新分段 UsLargeStandardSize
+  
+  // ===== 尺寸 / 重量 (英寸/磅) - 亚马逊填报用 =====
+  innerLenIn     Float?    @map("inner_len_in")
+  innerWidIn     Float?    @map("inner_wid_in")
+  innerHeiIn     Float?    @map("inner_hei_in")
+  outerLenIn     Float?    @map("outer_len_in")
+  outerWidIn     Float?    @map("outer_wid_in")
+  outerHeiIn     Float?    @map("outer_hei_in")
+  outerWeightLb  Float?    @map("outer_weight_lb")
+  
+  // ===== 元数据 =====
+  uploadedBy     Int?      @map("uploaded_by")    // 上传/最后修改人 user_id
+  notes          String?   @db.Text                // 备注
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+  
+  @@unique([tenantId, sku])
+  @@index([tenantId])
+  @@index([tenantId, brandCode])
+  @@index([tenantId, ownerName])
+  @@map("sku_base_info")
+}
+
+// v0.7.0: 分布式锁 - 多实例部署时防止 cron 重复执行
+// 单实例部署可忽略, 但表存在不影响
+model CronLock {
+  id        Int      @id @default(autoincrement())
+  taskName  String   @unique @map("task_name") @db.VarChar(80)  // e.g. 'daily_sync'
+  lockedBy  String   @map("locked_by") @db.VarChar(80)          // hostname / instance id
+  lockedAt  DateTime @map("locked_at")
+  expireAt  DateTime @map("expire_at")                          // 锁过期时间 (防死锁)
+  
+  @@map("cron_locks")
+}
+
+// v0.7.1: 入库日期手动覆盖
+// 业务方手动调整某批次的预计入库日期 (因为 G+ 算的预计到货日 跟实际情况可能有差)
+// 修改后 影响 仿真覆盖天数 + 补货决策
+// batchKey 格式: <transferCode>|<sku>  例: TF2602260041|EP-PP10BB-2PACK
+// (transferCode 是 G+ 调拨单号, 跨同步稳定; sku 因为一个调拨单可能有多个 SKU)
+model InboundDateOverride {
+  id            Int      @id @default(autoincrement())
+  tenantId      Int      @map("tenant_id")
+  sku           String   @db.VarChar(80)
+  batchKey      String   @map("batch_key") @db.VarChar(120)  // e.g. "TF2602260041|EP-PP10BB-2PACK"
+  originalDate  String?  @map("original_date") @db.VarChar(20)  // G+ 算的原始日期, 仅审计用
+  overrideDate  String   @map("override_date") @db.VarChar(20)  // 用户改的新日期 YYYY-MM-DD
+  note          String?  @db.VarChar(200)                     // 备注 (例如 "船延期 5 天")
+  updatedBy     Int      @map("updated_by")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+  
+  @@unique([tenantId, sku, batchKey])
+  @@index([tenantId])
+  @@index([tenantId, sku])
+  @@map("inbound_date_overrides")
+}
+
+// v0.8.0: 发货指令归档
+// 业务方上传亚马逊货件 CSV+PDF → 系统拆分按 SKU + 海外仓 → 渲染 xlsx → 确认冻结归档
+//
+// 关键设计:
+// 1. 一次发货 = 一个 ShipmentInstruction = N 个货件 (FBA Shipment) × M 个海外仓
+// 2. 子表 InstructionItem 是表格里的每一行 (1 SKU 在 1 货件 1 合同号 1 海外仓 的发货)
+// 3. status=draft 可改, status=confirmed 全部冻结
+// 4. 原始 CSV/PDF + 拆分后子 PDF + 渲染 xlsx 全部存 LONGBLOB
+model ShipmentInstruction {
+  id              Int      @id @default(autoincrement())
+  tenantId        Int      @map("tenant_id")
+  
+  // === 来源信息 ===
+  shipmentIds     Json     @map("shipment_ids")      // ["FBA19DKH7HPS", "FBA19DKFVKY7", ...]
+  shipDate        DateTime @map("ship_date") @db.Date  // 发货日期
+  shipMode        String   @default("LTL") @map("ship_mode") @db.VarChar(10)  // v0.8.0: LTL / UPS
+  waybillPrefix   String?  @map("waybill_prefix") @db.VarChar(60)  // e.g. "AMUS2026051114"
+  notes           String?  @db.Text
+  
+  // === 原始文件 (归档) ===
+  // 用 JSON 数组存元数据: [{ shipmentId, csvBlob, csvFileName, pdfBlob, pdfFileName, ... }]
+  // 实际文件存到 ShipmentInstructionFile 子表 (避免单行过大)
+  csvFileCount    Int      @default(0) @map("csv_file_count")
+  pdfFileCount    Int      @default(0) @map("pdf_file_count")
+  
+  // === 拆分后产物 ===
+  totalBoxes      Int      @default(0) @map("total_boxes")
+  totalItems      Int      @default(0) @map("total_items")
+  warehouses      Json     @default("[]")             // ["未半海外仓", "多发货"] 涉及的海外仓
+  
+  // === 状态 ===
+  status          String   @default("draft") @db.VarChar(20)  // draft / confirmed
+  confirmedAt     DateTime? @map("confirmed_at")
+  confirmedBy     Int?     @map("confirmed_by")
+  
+  // === 审计 ===
+  createdBy       Int      @map("created_by")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+  
+  items           InstructionItem[]
+  files           ShipmentInstructionFile[]
+  
+  @@index([tenantId, status])
+  @@index([tenantId, shipDate])
+  @@index([tenantId, createdAt])
+  @@map("shipment_instructions")
+}
+
+// 子表: 每行 = 1 SKU 在 1 货件 1 合同号 1 海外仓 的发货明细
+// 跟业务方 xlsx 表格一行对应
+model InstructionItem {
+  id              Int      @id @default(autoincrement())
+  instructionId   Int      @map("instruction_id")
+  
+  // === 货件归属 ===
+  amazonShipmentId String  @map("amazon_shipment_id") @db.VarChar(20)  // FBA19DKH7HPS (UPS模式可为空, 跨货件聚合)
+  toFbaWarehouse  String?  @map("to_fba_warehouse") @db.VarChar(10)    // IND9
+  toFbaAddress    String?  @map("to_fba_address") @db.VarChar(300)     // v0.8.0 九方需要全地址 "FAT2 - 3315 N KELSEY ST..."
+  waybillNo       String?  @map("waybill_no") @db.VarChar(60)          // AMUS2026051114-1
+  
+  // === 海外仓 (跨仓拆分的核心字段) ===
+  warehouseName   String   @map("warehouse_name") @db.VarChar(80)  // "未半海外仓" / "多发货" / "九方" / "大榕树"
+  warehouseCode  String?  @map("warehouse_code") @db.VarChar(20)   // v0.8.0 "WB01" 等
+  
+  // === SKU 信息 ===
+  internalSku     String   @map("internal_sku") @db.VarChar(80)    // POL-PLF-INTA-3OZ-2PACK (CSV.SKU)
+  orderCode       String?  @map("order_code") @db.VarChar(80)      // POL-PLF-INTA-2PACK (海外仓编码)
+  brand           String?  @db.VarChar(40)                          // poolpure / toread
+  fnsku           String?  @db.VarChar(20)                          // X002JE009H
+  asin            String?  @db.VarChar(20)
+  
+  // === 批次信息 (FIFO 拆分核心) ===
+  contractNo      String?  @map("contract_no") @db.VarChar(40)     // YP-2604007-2 (= 未半"入仓号" / 大榕树"货柜号" / 九方"客户订单号")
+  containerNo     String?  @map("container_no") @db.VarChar(40)    // v0.8.0 九方海运提单 CSGU6292364 (跟 contractNo 1:1)
+  batchNo         String?  @map("batch_no") @db.VarChar(40)        // v0.8.0 大榕树内部批次 B240679 (一个合同→多批)
+  
+  // === 发货数据 ===
+  boxCount        Int      @map("box_count")                        // 36
+  itemCount       Int      @map("item_count")                       // 432
+  boxQtyPerCarton Int?     @map("box_qty_per_carton")                // v0.8.0 装箱量 (件/箱)
+  boxNumbers      Json     @map("box_numbers")                      // ["...U000019", "...U000020", ...]
+  
+  // === xlsx 固定字段 (允许覆盖) ===
+  shopCode        String   @default("AMZ") @map("shop_code") @db.VarChar(20)
+  operationDesc   String   @default("按托拍出库") @map("operation_desc") @db.VarChar(80)
+  packingReq      String   @default("请贴大标和托拍标签发走,并且只贴一张FBA标签,无需贴两张") @map("packing_req") @db.Text
+  shipChannel     String   @default("LTL自提") @map("ship_channel") @db.VarChar(40)
+  remark          String   @default("AMZ put on FBA label and pallet label") @db.VarChar(500)
+  newFnsku        String   @default("无") @map("new_fnsku") @db.VarChar(20)
+  palletCount     Int?     @map("pallet_count")                     // v0.8.0 打板数 (九方独有)
+  
+  // 排序 (在 xlsx 里的行号)
+  rowOrder        Int      @map("row_order")
+  
+  instruction     ShipmentInstruction @relation(fields: [instructionId], references: [id], onDelete: Cascade)
+  
+  @@index([instructionId])
+  @@index([instructionId, warehouseName])
+  @@index([instructionId, amazonShipmentId])
+  @@map("instruction_items")
+}
+
+// 子表: 存储原始 CSV/PDF + 拆分后子 PDF + 渲染 xlsx
+// 拆分子表避免 ShipmentInstruction 主表行过大,加快列表查询
+model ShipmentInstructionFile {
+  id              Int      @id @default(autoincrement())
+  instructionId   Int      @map("instruction_id")
+  
+  fileType        String   @map("file_type") @db.VarChar(20)   // "csv" / "pdf_original" / "pdf_split" / "xlsx_output"
+  warehouseName   String?  @map("warehouse_name") @db.VarChar(80)  // pdf_split / xlsx_output 时填
+  shipmentId      String?  @map("shipment_id") @db.VarChar(20)     // csv / pdf_original 时填 (FBA19...)
+  sku             String?  @db.VarChar(80)                          // pdf_split 时填
+  
+  fileName        String   @map("file_name") @db.VarChar(255)
+  fileSize        Int      @map("file_size")
+  fileBlob        Bytes    @map("file_blob")                        // LONGBLOB
+  
+  createdAt       DateTime @default(now()) @map("created_at")
+  
+  instruction     ShipmentInstruction @relation(fields: [instructionId], references: [id], onDelete: Cascade)
+  
+  @@index([instructionId, fileType])
+  @@index([instructionId, warehouseName])
+  @@map("shipment_instruction_files")
+}
+
+// v0.8.0 part2b: 大榕树批次号库存表 (基于业务方实际导出格式调整)
+// 业务方在「SKU 资料」→「大榕树库存」页面上传 xlsx
+//
+// 数据来源:
+//   大榕树系统 → 导出 xlsx (含: 装箱编号/自定义编号/SKU/可用数量/重量/尺寸)
+//   字段映射:
+//     - 装箱编号 (B240679) → batchNo
+//     - 自定义编号 (YP-...) → contractNo
+//     - SKU "POL-XXX * N" → orderCode + boxQtyPerCarton
+//     - 可用数量 → remainingQty
+//
+// FIFO 排序依据 (Q1 答案):
+//   按 G+ 调拨单的"预计出运日期" (代码层调 gerpClient 关联)
+//   存到 arrivedAt 字段 (语义复用, 字段名沿用以避免迁移)
+//   tie 时按 batchNo 字典序兜底
+//
+// 上传机制 (Q3 答案):
+//   每次"覆盖式快照" - 上传整表先 DELETE 旧数据再 INSERT
+//   系统不维护"已发货扣减"; 每次导入都是最新可用量
+//
+// 关系:
+//   contractNo (G+ 合同号 YP-)  1 : N batchNo (大榕树装箱编号 B-)
+//   batchNo  1 : 1 行
+model BanyanBatchInventory {
+  id              Int      @id @default(autoincrement())
+  tenantId        Int      @map("tenant_id")
+  warehouseName   String   @map("warehouse_name") @db.VarChar(80)  // "大榕树"
+  warehouseCode   String?  @map("warehouse_code") @db.VarChar(20)  // "USCA09" (大榕树 xlsx 第1列)
+  
+  // SKU 关联 (用海外仓 orderCode)
+  orderCode       String   @map("order_code") @db.VarChar(80)      // POL-PLFC-7459-4OZ-4PACK (剥掉" * N" 后缀)
+  
+  // 批次信息
+  batchNo         String   @map("batch_no") @db.VarChar(40)        // B240679 (大榕树"装箱编号")
+  contractNo      String?  @map("contract_no") @db.VarChar(40)     // YP-2603052-2 (大榕树"自定义编号")
+  
+  // 库存 (只用大榕树"可用数量", 不计锁定/不可售/销毁 - Q2 答案)
+  remainingQty    Int      @map("remaining_qty")                    // 可发量
+  boxQtyPerCarton Int?     @map("box_qty_per_carton")               // 单箱件数 (从 SKU 的" * N" 解析)
+  
+  // FIFO 排序字段 (语义: G+ 出运日; 字段名沿用 arrived_at 避免迁移)
+  arrivedAt       DateTime? @map("arrived_at") @db.Date             // null = 还没关联到 G+ 调拨单, 用 batchNo 字典序兜底
+  dispatchDateSource String? @map("dispatch_date_source") @db.VarChar(20)  // "gerp" (自动) / "manual" (业务方手填)
+  
+  // 附加信息 (大榕树 xlsx 提供, 备用)
+  weightKg        Float?   @map("weight_kg")                        // 单箱重量
+  sizeCm          String?  @map("size_cm") @db.VarChar(40)          // "37.6 * 35 * 81.1"
+  
+  // 导入追溯
+  importBatchId   String?  @map("import_batch_id") @db.VarChar(40)  // 标识本次上传 (uuid)
+  notes           String?  @db.Text
+  
+  // 审计
+  createdBy       Int      @map("created_by")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+  
+  @@unique([tenantId, warehouseName, orderCode, batchNo])
+  @@index([tenantId, warehouseName, orderCode])
+  @@index([tenantId, warehouseName, arrivedAt])
+  @@index([tenantId, importBatchId])
+  @@map("banyan_batch_inventory")
+}

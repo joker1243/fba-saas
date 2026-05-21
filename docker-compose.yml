@@ -1,0 +1,68 @@
+# 共存方案: 这台 EC2 已经跑 WordPress (用了 80/3306)
+# 我们的 fba-saas 用不冲突的端口:
+#   MySQL: 仅容器内访问, 不暴露主机
+#   Backend: 主机 3001
+#   Frontend: 主机 8080 (访问 http://IP:8080)
+
+services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      # 必须在 .env 设置 MYSQL_PASSWORD - 不再有默认值
+      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD must be set in .env}
+      MYSQL_DATABASE: fba_saas
+    # ⭐⭐ utf8mb4 + max_packet 全部从 my.cnf 挂载
+    # 修 中文乱码 bug: "未半-AMZ" → "??-AMZ"
+    # 同时含 max_allowed_packet=256M (修 prisma 大JSON 写入失败)
+    # 不暴露 3306 到主机, 避免和 WordPress 的 MySQL 冲突
+    expose:
+      - "3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./mysql-conf:/etc/mysql/conf.d
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: "mysql://root:${MYSQL_PASSWORD}@mysql:3306/fba_saas?connection_limit=10&charset=utf8mb4"
+      # ⭐ JWT_SECRET 必填且 ≥32 字符 - 启动时校验
+      JWT_SECRET: "${JWT_SECRET:?JWT_SECRET must be set in .env (openssl rand -base64 48)}"
+      # ⭐ APP_ENCRYPTION_KEY 加密 G+ 凭证 - 32 字节 base64; 生产必填(start.sh 启动时校验), dev 可空 (回退派生)
+      APP_ENCRYPTION_KEY: "${APP_ENCRYPTION_KEY:-}"
+      PORT: "3001"
+      # CORS - 必须在 .env 设置具体的 origin
+      CORS_ORIGIN: "${CORS_ORIGIN:-http://localhost:8080}"
+      # NODE_ENV - production 模式下 不会跑 seed / 用 migrate deploy
+      NODE_ENV: "${NODE_ENV:-development}"
+      # 是否允许公开注册 (false = 关闭注册接口)
+      ALLOW_REGISTRATION: "${ALLOW_REGISTRATION:-false}"
+      # ⭐ 是否允许 seed demo 账号 (默认 false)
+      ALLOW_DEMO_SEED: "${ALLOW_DEMO_SEED:-false}"
+      # cron 失败 告警 webhook (可选)
+      ALERT_WEBHOOK_URL: "${ALERT_WEBHOOK_URL:-}"
+    ports:
+      - "3001:3001"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    volumes:
+      - backend_secret:/app/data
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    # 主机 8080 → 容器 80, 避免和 WordPress 的 80 冲突
+    ports:
+      - "8080:80"
+    depends_on:
+      - backend
+
+volumes:
+  mysql_data:
+  backend_secret:
